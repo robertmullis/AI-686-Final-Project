@@ -1,0 +1,6 @@
+datasets==5.2.0
+torch==2.15.0
+torchcodec==1.0.0
+librosa==1.0.1
+soundfile==0.14.0
+numpy==2.5.5
