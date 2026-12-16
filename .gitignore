@@ -1,2 +1,16 @@
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+
+# Dataset and generated data (huge, can be regenerated)
+accented_english/
 data/
 features/
+
+# Model weights (large: best.pt ~60 MB, last.pt ~180 MB per run)
+checkpoints/
+*.pt
+
+# Hugging Face / datasets caches
+.cache/
