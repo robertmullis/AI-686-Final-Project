@@ -1,15 +1,18 @@
 """Accented English speech recognition: CNN + BiGRU + CTC trained from scratch on AESRC2020 (pengyizhou/accented_english).
 
-Flow:
-  1. Load the parquet files, clean the text, remove valid/test sentences that also occur in train,
-     compute log-mel features (skipped if the features already exist) and plot one example CNN input.
-  2. Fork on TEST:
-       TEST = False: train + plot training loss, validate every epoch + plot validation loss / WER,
-                     keep the epoch with the best validation WER, report results on the validation set.
-       TEST = True:  train + plot training loss for the fixed number of epochs (no validation),
-                     then evaluate the final model once on the test set.
-  3. Report: overall WER and CER, average of the per-accent WERs, per-accent table with error types,
-     speaking rate and unseen words per accent, example transcriptions, plots and CSV files.
+What this script does:
+  1. Prepare the data: load the parquet files, clean up the transcripts, remove validation/test
+     sentences that also appear in training, compute log-mel features (skipped if features already
+     exist). Saves an image of one example CNN input.
+
+  2. Train the model and plot the training loss. 
+     What happens next is determined by the 'TEST' switch:
+       TEST = False: check the model on the validation set after every epoch, plot validation
+                     loss and WER, and keep the epoch with the best validation WER.
+       TEST = True:  train for the full number of epochs without validation, then check the
+                     final model once on the test set.
+  3. Report the results: overall WER and CER, average of the per-accent WERs, per-accent results (error types, speaking
+     rate, unseen words), example transcriptions, plots and CSV files.
 
 Run from the project folder:  python fpcode.py
 
@@ -70,6 +73,8 @@ DROPOUT = 0.2
 SEED = 0
 NUM_WORKERS = 2
 LOG_EVERY = 200
+WEIGHT_DECAY = 1e-2
+BUCKET_JITTER = 20
 
 ACCENTS = ['AMERICAN', 'BRITISH', 'CHINESE', 'INDIAN', 'JAPANESE', 'KOREAN', 'PORTUGUESE', 'RUSSIAN']
 CHARS = " 'abcdefghijklmnopqrstuvwxyz"
@@ -97,6 +102,7 @@ def add_text(batch):
 
 def load_splits():
     """Load the parquet files, add duration and normalized text, remove valid/test sentences seen in train."""
+    
     splits = {}
     for split in ["train", "valid", "test"]:
         ds = load_dataset("parquet", data_files=f"{PARQUET_DIR}/{split}*.parquet", split="train")
@@ -112,9 +118,11 @@ def load_splits():
         splits[split] = splits[split].filter(lambda t: t != "" and t not in train_texts, input_columns="text")
         print(f"{split}: removed {before - len(splits[split])} clips whose sentence occurs in train")
     before = len(splits["train"])
+
     splits["train"] = splits["train"].filter(
         lambda d, t: MIN_SEC <= d <= MAX_SEC and t != "", input_columns=["duration", "text"])
     print(f"train: kept {len(splits['train'])} of {before} clips ({MIN_SEC}-{MAX_SEC} s)")
+
     return splits
 
 
@@ -135,39 +143,51 @@ def log_mel(y):
 
 def preprocess_split(ds, split):
     """Write unpadded log-mel features (clip i = features[offsets[i]:offsets[i+1]]), targets and metadata."""
+    
     out = f"{FEAT_DIR}/{split}"
     os.makedirs(out, exist_ok=True)
-    n = len(ds)
-    capacity = sum(round(d * SAMPLE_RATE) // HOP_LENGTH + 1 for d in ds["duration"]) + 2 * n
+    num_clips = len(ds)
+    # +2 frames per clip as a safety margin for rounding in the frame count
+    capacity = sum(round(d * SAMPLE_RATE) // HOP_LENGTH + 1 for d in ds["duration"]) + 2 * num_clips
     feats = np.lib.format.open_memmap(f"{out}/features.npy", mode="w+", dtype=np.float16, shape=(capacity, N_MELS))
-    offsets, accents, targets = np.zeros(n + 1, dtype=np.int64), np.zeros(n, dtype=np.int64), []
+    
+    offsets = np.zeros(num_clips + 1, dtype=np.int64) # clip i is feats[offsets[i]:offsets[i + 1]]
+    accents = np.zeros(num_clips, dtype=np.int64)
+    targets = []
     for i, entry in enumerate(ds):
-        lm = log_mel(load_audio(entry["audio"]["bytes"]))
-        feats[offsets[i]:offsets[i] + len(lm)] = lm
-        offsets[i + 1] = offsets[i] + len(lm)
+        clip_feats = log_mel(load_audio(entry["audio"]["bytes"]))
+        start, end = offsets[i], offsets[i] + len(clip_feats)
+        feats[start:end] = clip_feats
+        offsets[i + 1] = end
         accents[i] = ACCENT_2_INDEX[entry["accent"]]
         targets.append([CHAR_2_INDEX[c] for c in entry["text"]])
         if i % 5000 == 0:
-            print(f"  {split}: {i}/{n}")
+            print(f"  {split}: {i}/{num_clips}")
     feats.flush()
+    
     np.save(f"{out}/offsets.npy", offsets)
     np.save(f"{out}/accents.npy", accents)
     np.save(f"{out}/targets.npy", np.concatenate(targets).astype(np.int64))
     np.save(f"{out}/target_offsets.npy", np.cumsum([0] + [len(t) for t in targets]))
     pd.DataFrame({"id": ds["id"], "accent": ds["accent"], "speaker": ds["speaker"], "text": ds["text"]}) \
         .to_csv(f"{out}/meta.csv", index=False)
-    print(f"{split}: {n} clips, {offsets[-1]} frames")
+    print(f"{split}: {num_clips} clips, {offsets[-1]} frames")
+    
     return feats, int(offsets[-1])
 
 
 def save_norm_stats(feats, total_frames, chunk=1_000_000):
-    s, sq = np.zeros(N_MELS), np.zeros(N_MELS)
-    for a in range(0, total_frames, chunk):
-        f = feats[a:min(a + chunk, total_frames)].astype(np.float64)
-        s += f.sum(0)
-        sq += (f ** 2).sum(0)
-    mean = s / total_frames
-    np.savez(f"{FEAT_DIR}/norm_stats.npz", mean=mean, std=np.sqrt(sq / total_frames - mean ** 2))
+    """Mean and standard deviation of each mel band over all training frames, read in chunks to save memory."""
+
+    band_sum = np.zeros(N_MELS)
+    band_sq_sum = np.zeros(N_MELS)
+    for start in range(0, total_frames, chunk):
+        frames = feats[start:min(start + chunk, total_frames)].astype(np.float64)
+        band_sum += frames.sum(0)
+        band_sq_sum += (frames ** 2).sum(0)
+    mean = band_sum / total_frames
+    std = np.sqrt(band_sq_sum / total_frames - mean ** 2)
+    np.savez(f"{FEAT_DIR}/norm_stats.npz", mean=mean, std=std)
 
 
 def prepare_data():
@@ -184,17 +204,18 @@ def prepare_data():
 
 def plot_logmel_example(split="train", i=EXAMPLE_CLIP, out_dir="."):
     """Plot one clip's log-mel spectrogram and the normalized version that goes into the CNN."""
-    d = f"{FEAT_DIR}/{split}"
-    offsets = np.load(f"{d}/offsets.npy")
-    feats = np.load(f"{d}/features.npy", mmap_mode="r")
-    row = pd.read_csv(f"{d}/meta.csv", keep_default_na=False).iloc[i]
+    
+    split_dir = f"{FEAT_DIR}/{split}"
+    offsets = np.load(f"{split_dir}/offsets.npy")
+    feats = np.load(f"{split_dir}/features.npy", mmap_mode="r")
+    row = pd.read_csv(f"{split_dir}/meta.csv", keep_default_na=False).iloc[i]
     stats = np.load(f"{FEAT_DIR}/norm_stats.npz")
-    lm = feats[offsets[i]:offsets[i + 1]].astype(np.float32)
-    normalized = (lm - stats["mean"]) / stats["std"]
-    seconds = len(lm) * HOP_LENGTH / SAMPLE_RATE
+    clip_feats = feats[offsets[i]:offsets[i + 1]].astype(np.float32)
+    normalized = (clip_feats - stats["mean"]) / stats["std"]
+    seconds = len(clip_feats) * HOP_LENGTH / SAMPLE_RATE
 
     fig, axes = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
-    for ax, data, title, label in [(axes[0], lm, "Log-mel spectrogram", "dB"),
+    for ax, data, title, label in [(axes[0], clip_feats, "Log-mel spectrogram", "dB"),
                                    (axes[1], normalized, "Normalized log-mel (CNN input)", "std. units")]:
         im = ax.imshow(data.T, origin="lower", aspect="auto", cmap="magma", extent=[0, seconds, 0, N_MELS])
         ax.set_ylabel("mel band")
@@ -206,10 +227,11 @@ def plot_logmel_example(split="train", i=EXAMPLE_CLIP, out_dir="."):
     path = f"{out_dir}/logmel_example.png"
     fig.savefig(path, dpi=150)
     plt.close(fig)
+    
     print(f"\nExample CNN input: {split} clip {i}, {row['accent']}, {seconds:.2f} s, "
-          f"{len(lm)} frames x {N_MELS} mel bands -> {len(lm) // 4} output frames after the CNN")
+          f"{len(clip_feats)} frames x {N_MELS} mel bands -> {len(clip_feats) // 4} output frames after the CNN")
     print(f'   text: "{row["text"]}"')
-    print(f"   log-mel range {lm.min():.1f} to {lm.max():.1f} dB; normalized mean {normalized.mean():.2f}, "
+    print(f"   log-mel range {clip_feats.min():.1f} to {clip_feats.max():.1f} dB; normalized mean {normalized.mean():.2f}, "
           f"std {normalized.std():.2f}")
     print(f"   saved {path}")
 
@@ -220,7 +242,7 @@ class ASRDataset(Dataset):
         self.feats = None   # opened lazily in each worker (memmaps must not be pickled)
         self.offsets = np.load(f"{self.dir}/offsets.npy")
         self.targets = np.load(f"{self.dir}/targets.npy")
-        self.t_offsets = np.load(f"{self.dir}/target_offsets.npy")
+        self.target_offsets = np.load(f"{self.dir}/target_offsets.npy")
         self.accents = np.load(f"{self.dir}/accents.npy")
         stats = np.load(f"{FEAT_DIR}/norm_stats.npz")
         self.mean, self.std = stats["mean"].astype(np.float32), stats["std"].astype(np.float32)
@@ -234,14 +256,17 @@ class ASRDataset(Dataset):
         if self.feats is None:
             self.feats = np.load(f"{self.dir}/features.npy", mmap_mode="r")
         x = (self.feats[self.offsets[i]:self.offsets[i + 1]].astype(np.float32) - self.mean) / self.std
-        y = self.targets[self.t_offsets[i]:self.t_offsets[i + 1]]
+        y = self.targets[self.target_offsets[i]:self.target_offsets[i + 1]]
         return torch.from_numpy(x), torch.from_numpy(y), i
 
 
 def collate(batch):
+    """Pad a batch's clips to the same length and join their transcripts end to end (needed for CTCLoss)."""
     xs, ys, idx = zip(*batch)
-    return (pad_sequence(xs, batch_first=True), torch.tensor([len(x) for x in xs]),
-            torch.cat(ys), torch.tensor([len(y) for y in ys]), torch.tensor(idx))
+    x_lens = torch.tensor([len(x) for x in xs])
+    y_lens = torch.tensor([len(y) for y in ys])
+    return (pad_sequence(xs, batch_first=True), x_lens,
+            torch.cat(ys), y_lens, torch.tensor(idx))
 
 
 class BucketSampler(Sampler):
@@ -252,7 +277,7 @@ class BucketSampler(Sampler):
     def __iter__(self):
         lens = self.lengths[self.indices].astype(np.float64)
         if self.shuffle:
-            lens = lens + np.random.rand(len(lens)) * 20
+            lens = lens + np.random.rand(len(lens)) * BUCKET_JITTER
         order = self.indices[np.argsort(lens)]
         batches = [order[i:i + self.batch_size].tolist() for i in range(0, len(order), self.batch_size)]
         if self.shuffle:
@@ -264,12 +289,18 @@ class BucketSampler(Sampler):
 
 
 def subset_by_accent(accents, fraction, seed):
+    """Pick the same fraction of clips from every accent (used for quick tuning runs)."""
+    
     if fraction >= 1.0:
         return np.arange(len(accents))
     rng = np.random.default_rng(seed)
-    return np.sort(np.concatenate([rng.choice(np.flatnonzero(accents == a), replace=False,
-                                              size=max(1, int((accents == a).sum() * fraction)))
-                                   for a in np.unique(accents)]))
+
+    picked = []
+    for accent in np.unique(accents):
+        accent_clips = np.flatnonzero(accents == accent)
+        size = max(1, int(len(accent_clips) * fraction))
+        picked.append(rng.choice(accent_clips, size=size, replace=False))
+    return np.sort(np.concatenate(picked))
 
 
 def make_loader(ds, indices, shuffle):
@@ -301,23 +332,28 @@ class CNNBiGRU(nn.Module):
         return x_lens
 
     def forward(self, x, x_lens):
-        x = self.cnn(x.unsqueeze(1))
-        b, c, t, f = x.shape
-        x = self.dropout(self.proj(x.permute(0, 2, 1, 3).reshape(b, t, c * f)))
+        x = self.cnn(x.unsqueeze(1)) 
+        batch, channels, steps, freq = x.shape
+        x = x.permute(0, 2, 1, 3).reshape(batch, steps, channels * freq) # one feature vector per time step
+        x = self.dropout(self.proj(x))
         out_lens = self.output_lengths(x_lens)
-        x, _ = self.gru(pack_padded_sequence(x, out_lens.cpu(), batch_first=True, enforce_sorted=False))
-        x, _ = pad_packed_sequence(x, batch_first=True, total_length=t)
-        return self.out(self.dropout(x)), out_lens
+        packed = pack_padded_sequence(x, out_lens.cpu(), batch_first=True, enforce_sorted=False)
+        
+        x, _ = self.gru(packed)
+        x, _ = pad_packed_sequence(x, batch_first=True, total_length=steps)
+        return self.out(self.dropout(x)), out_lens # logits (batch, steps, NUM_CLASSES)
 
 
 def greedy_decode(logits, out_lens):
+    """Most likely character at each step, then merge repeats and drop blanks."""
     texts = []
-    for seq, n in zip(logits.argmax(-1).cpu().numpy(), out_lens.tolist()):
-        chars, prev = [], 0
-        for k in seq[:n]:
-            if k != prev and k != 0:
-                chars.append(INDEX_2_CHAR[int(k)])
-            prev = k
+    for char_ids, length in zip(logits.argmax(-1).cpu().numpy(), out_lens.tolist()):
+        chars = []
+        prev_id = 0
+        for char_id in char_ids[:length]:
+            if char_id != prev_id and char_id != 0:
+                chars.append(INDEX_2_CHAR[int(char_id)])
+            prev_id = char_id
         texts.append(" ".join("".join(chars).split()))
     return texts
 
@@ -325,15 +361,19 @@ def greedy_decode(logits, out_lens):
 @torch.no_grad()
 def evaluate(model, loader, ds, device, ctc):
     """Greedy transcriptions (in dataset order) and average CTC loss for one split."""
+    
     model.eval()
     preds, total_loss, n_batches = {}, 0.0, 0
     for x, x_lens, y, y_lens, idx in loader:
         with torch.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
             logits, out_lens = model(x.to(device, non_blocking=True), x_lens)
-        total_loss += ctc(logits.float().log_softmax(-1).transpose(0, 1), y.to(device), out_lens, y_lens).item()
+
+        log_probs = logits.float().log_softmax(-1).transpose(0, 1)
+        total_loss += ctc(log_probs, y.to(device), out_lens, y_lens).item()
         n_batches += 1
         for i, text in zip(idx.tolist(), greedy_decode(logits.float(), out_lens)):
             preds[i] = text
+    
     model.train()
     return [preds[i] for i in range(len(ds))], total_loss / n_batches
 
@@ -343,6 +383,59 @@ def run_name():
     return (f"frac{TRAIN_FRACTION}_ep{EPOCHS}_lr{LR}_bs{BATCH_SIZE}_cnn{CNN_LAYERS}x{CNN_CHANNELS}"
             f"_L{GRU_LAYERS}_H{GRU_HIDDEN}_drop{DROPOUT}_seed{SEED}_{'test' if TEST else 'valid'}")
 
+
+def load_checkpoint(path, model, optimizer, scheduler, scaler, device):
+    """Resume an interrupted run. Return (first epoch to run, best WER)."""
+    if not os.path.exists(path):
+        return 0, float("inf")
+    checkpoint = torch.load(path, map_location=device)
+    model.load_state_dict(checkpoint["model"])
+    optimizer.load_state_dict(checkpoint["optimizer"])
+    scheduler.load_state_dict(checkpoint["scheduler"])
+    scaler.load_state_dict(checkpoint["scaler"])
+    print(f"resumed after epoch {checkpoint['epoch'] + 1}")
+    return checkpoint["epoch"] + 1, checkpoint["best_wer"]
+
+
+def train_one_epoch(model, loader, optimizer, scheduler, scaler, ctc, device, epoch):
+    """One pass over the training data. Returns the average training loss."""
+    model.train()
+    start_time = time.time()
+    running_loss = 0.0
+    epoch_loss = 0.0
+
+    for step, (x, x_lens, y, y_lens, _) in enumerate(loader, 1):
+        x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+        with torch.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
+            logits, out_lens = model(x, x_lens)
+        loss = ctc(logits.float().log_softmax(-1).transpose(0, 1), y, out_lens, y_lens)
+        
+        optimizer.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
+        scaler.step(optimizer)
+        scaler.update()
+        scheduler.step()
+        
+        running_loss += loss.item()
+        epoch_loss += loss.item()
+        if step % LOG_EVERY == 0:
+            per_batch = (time.time() - start_time) / step
+            print(f"epoch {epoch + 1} step {step}/{len(loader)} loss {running_loss / LOG_EVERY:.3f} "
+                    f"lr {scheduler.get_last_lr()[0]:.2e} {per_batch:.3f}s/batch, "
+                    f"epoch ETA {per_batch * (len(loader) - step) / 60:.1f} min")
+            running_loss = 0.0
+    return epoch_loss / len(loader)
+
+def append_log_row(path, row):
+    new_file = not os.path.exists(path)
+    with open(path, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(row))
+        if new_file:
+            writer.writeheader()
+        writer.writerow(row)
+        
 
 def train(run_dir, device, validate):
     """Train; if validate, evaluate on valid after every epoch and keep the best epoch as best.pt.
@@ -358,49 +451,24 @@ def train(run_dir, device, validate):
 
     model = CNNBiGRU().to(device)
     print(f"model parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M")
+    
     ctc = nn.CTCLoss(blank=0, zero_infinity=True)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=1e-2)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
     scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=LR, total_steps=EPOCHS * len(train_loader),
                                                     pct_start=0.1)
     scaler = torch.amp.GradScaler(enabled=device.type == "cuda")
     model_path = f"{run_dir}/{'best' if validate else 'final'}.pt"
     log_path, last_path = f"{run_dir}/log.csv", f"{run_dir}/last.pt"
 
-    start_epoch, best_wer = 0, float("inf")
-    if os.path.exists(last_path):
-        ckpt = torch.load(last_path, map_location=device)
-        for obj, key in [(model, "model"), (optimizer, "optimizer"), (scheduler, "scheduler"), (scaler, "scaler")]:
-            obj.load_state_dict(ckpt[key])
-        start_epoch, best_wer = ckpt["epoch"] + 1, ckpt["best_wer"]
-        print(f"resumed after epoch {start_epoch}")
-
+    start_epoch, best_wer = load_checkpoint(last_path, model, optimizer, scheduler, scaler, device)
+    
     for epoch in range(start_epoch, EPOCHS):
-        model.train()
-        t0, running, epoch_loss, n_steps = time.time(), 0.0, 0.0, 0
-        for step, (x, x_lens, y, y_lens, _) in enumerate(train_loader, 1):
-            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
-            with torch.autocast("cuda", dtype=torch.float16, enabled=device.type == "cuda"):
-                logits, out_lens = model(x, x_lens)
-            loss = ctc(logits.float().log_softmax(-1).transpose(0, 1), y, out_lens, y_lens)
-            optimizer.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
-            scaler.step(optimizer)
-            scaler.update()
-            scheduler.step()
-            running += loss.item()
-            epoch_loss += loss.item()
-            n_steps += 1
-            if step % LOG_EVERY == 0:
-                per_batch = (time.time() - t0) / step
-                print(f"epoch {epoch + 1} step {step}/{len(train_loader)} loss {running / LOG_EVERY:.3f} "
-                      f"lr {scheduler.get_last_lr()[0]:.2e} {per_batch:.3f}s/batch, "
-                      f"epoch ETA {per_batch * (len(train_loader) - step) / 60:.1f} min")
-                running = 0.0
+        t0 = time.time()
+        train_loss = train_one_epoch(model, train_loader, optimizer, scheduler, scaler, ctc, device, epoch)
 
-        row = {"epoch": epoch + 1, "train_loss": round(epoch_loss / n_steps, 4)}
+        row = {"epoch": epoch + 1, "train_loss": round(train_loss, 4)}
         line = f"== epoch {epoch + 1} done, train loss {row['train_loss']:.3f}"
+        
         if validate:
             hyps, valid_loss = evaluate(model, valid_loader, valid_ds, device, ctc)
             refs = valid_ds.meta["text"].tolist()
@@ -413,39 +481,46 @@ def train(run_dir, device, validate):
                 line += "  (new best)"
         else:
             torch.save(model.state_dict(), model_path)
+
         row["minutes"] = round((time.time() - t0) / 60, 2)
         print(line + f"  [{row['minutes']:.1f} min]")
 
         torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
                     "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(),
                     "epoch": epoch, "best_wer": best_wer}, last_path)
-        new_file = not os.path.exists(log_path)
-        with open(log_path, "a", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(row))
-            if new_file:
-                writer.writeheader()
-            writer.writerow(row)
+        append_log_row(log_path, row)
 
     plot_training(log_path, run_dir, validate)
     return model_path
 
 
 def plot_training(log_path, run_dir, validate):
+    """Training (and validation) loss per epoch; with validation, also WER/CER per epoch."""
     log = pd.read_csv(log_path)
-    fig, axes = plt.subplots(1, 2 if validate else 1, figsize=(11 if validate else 6, 4))
-    axes = np.atleast_1d(axes)
-    axes[0].plot(log["epoch"], log["train_loss"], marker="o", label="train loss")
     if validate:
-        axes[0].plot(log["epoch"], log["valid_loss"], marker="o", label="validation loss")
+        fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+    else:
+        fig, axes = plt.subplots(1, 1, figsize=(6, 4))
+    axes = np.atleast_1d(axes)
+    loss_ax = axes[0]
+
+    loss_ax.plot(log["epoch"], log["train_loss"], marker="o", label="train loss")
+    loss_ax.set_ylabel("CTC loss")
+    loss_ax.set_title("Training loss")
+
+    if validate:
+        loss_ax.plot(log["epoch"], log["valid_loss"], marker="o", label="validation loss")
+        loss_ax.set_title("Training loss and validation loss")
+
+        error_ax = axes[1]
         best = log.loc[log["valid_wer"].idxmin()]
-        axes[1].plot(log["epoch"], log["valid_wer"], marker="o", color="tab:green", label="validation WER")
-        axes[1].plot(log["epoch"], log["valid_cer"], marker="o", color="tab:purple", label="validation CER")
-        axes[1].scatter([best["epoch"]], [best["valid_wer"]], s=140, facecolors="none", edgecolors="black",
-                        label=f"best WER {best['valid_wer']:.2f}% (epoch {int(best['epoch'])})")
-        axes[1].set_ylabel("error rate (%)")
-        axes[1].set_title("Validation error rates")
-    axes[0].set_ylabel("CTC loss")
-    axes[0].set_title("Training loss" + (" and validation loss" if validate else ""))
+        error_ax.plot(log["epoch"], log["valid_wer"], marker="o", color="tab:green", label="validation WER")
+        error_ax.plot(log["epoch"], log["valid_cer"], marker="o", color="tab:purple", label="validation CER")
+        error_ax.scatter([best["epoch"]], [best["valid_wer"]], s=140, facecolors="none", edgecolors="black",
+                         label=f"best WER {best['valid_wer']:.2f}% (epoch {int(best['epoch'])})")
+        error_ax.set_ylabel("error rate (%)")
+        error_ax.set_title("Validation error rates")
+
     for ax in axes:
         ax.set_xlabel("epoch")
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
@@ -460,12 +535,31 @@ def plot_training(log_path, run_dir, validate):
 
 # =============================== 3. results ===============================
 def scores(refs, hyps):
-    w = jiwer.process_words(refs, hyps)
-    n = w.hits + w.substitutions + w.deletions
-    return {"clips": len(refs), "words": n, "WER_%": round(100 * w.wer, 2), "CER_%": round(100 * jiwer.cer(refs, hyps), 2),
-            "sub_%": round(100 * w.substitutions / n, 2), "del_%": round(100 * w.deletions / n, 2),
-            "ins_%": round(100 * w.insertions / n, 2), "exact_sentences_%": round(100 * np.mean(
-                [r == h for r, h in zip(refs, hyps)]), 1)}
+    word_stats = jiwer.process_words(refs, hyps)
+    num_words = word_stats.hits + word_stats.substitutions + word_stats.deletions
+    exact_share = np.mean([ref == hyp for ref, hyp in zip(refs, hyps)])
+
+    return {"clips": len(refs),
+            "words": num_words,
+            "WER_%": round(100 * word_stats.wer, 2),
+            "CER_%": round(100 * jiwer.cer(refs, hyps), 2),
+            "sub_%": round(100 * word_stats.substitutions / num_words, 2),
+            "del_%": round(100 * word_stats.deletions / num_words, 2),
+            "ins_%": round(100 * word_stats.insertions / num_words, 2),
+            "exact_sentences_%": round(100 * exact_share, 1)}
+
+def per_accent_table(meta, train_vocab):
+    """One row per accent: scores, hours of audio, sentence length, speaking rate, unseen words."""
+    
+    rows = {}
+    for accent, accent_rows in meta.groupby("accent"):
+        words = [word for text in accent_rows["text"] for word in text.split()]
+        rows[accent] = {**scores(accent_rows["text"].tolist(), accent_rows["prediction"].tolist()),
+                        "hours": round(accent_rows["seconds"].sum() / 3600, 2),
+                        "words_per_sentence": round(accent_rows["n_words"].mean(), 1),
+                        "words_per_second": round((accent_rows["n_words"] / accent_rows["seconds"]).mean(), 2),
+                        "unseen_words_%": round(100 * np.mean([word not in train_vocab for word in words]), 2)}
+    return pd.DataFrame(rows).T.astype({"clips": int, "words": int}).sort_values("WER_%")
 
 
 def report(split, model_path, run_dir, device):
@@ -482,41 +576,38 @@ def report(split, model_path, run_dir, device):
     train_vocab = set(" ".join(pd.read_csv(f"{FEAT_DIR}/train/meta.csv", keep_default_na=False)["text"]).split())
 
     overall = scores(meta["text"].tolist(), hyps)
-    rows = {}
-    for accent, g in meta.groupby("accent"):
-        words = [w for t in g["text"] for w in t.split()]
-        rows[accent] = {**scores(g["text"].tolist(), g["prediction"].tolist()),
-                        "hours": round(g["seconds"].sum() / 3600, 2),
-                        "words_per_sentence": round(g["n_words"].mean(), 1),
-                        "words_per_second": round((g["n_words"] / g["seconds"]).mean(), 2),
-                        "unseen_words_%": round(100 * np.mean([w not in train_vocab for w in words]), 2)}
-    per_accent = pd.DataFrame(rows).T.astype({"clips": int, "words": int}).sort_values("WER_%")
+    per_accent = per_accent_table(meta, train_vocab)
+
+    avg_wer = per_accent["WER_%"].astype(float).mean()
+    avg_cer = per_accent["CER_%"].astype(float).mean()
+
+    # +1 = faster accents have higher WER, 0 = no relationship
     rate_corr = float(np.corrcoef(per_accent["words_per_second"].astype(float),
                                   per_accent["WER_%"].astype(float))[0, 1])
 
-    name = split.upper()
+
     pd.set_option("display.width", 250)
-    print(f"\n==================== RESULTS on {name} ({model_path}) ====================")
+    print(f"\n==================== RESULTS on {split.upper()} ({model_path}) ====================")
     print(f"{overall['clips']} clips, {overall['words']} words, CTC loss {loss:.3f}")
     print(f"Overall WER {overall['WER_%']:.2f}%   CER {overall['CER_%']:.2f}%   "
           f"(substitutions {overall['sub_%']}%, deletions {overall['del_%']}%, insertions {overall['ins_%']}%)")
-    print(f"Average of the per-accent WERs {per_accent['WER_%'].astype(float).mean():.2f}%   "
-          f"CER {per_accent['CER_%'].astype(float).mean():.2f}%")
+    print(f"Average of the per-accent WERs {avg_wer:.2f}%   "
+          f"CER {avg_cer:.2f}%")
     print(f"Sentences recognized exactly: {overall['exact_sentences_%']}%")
     print(f"Correlation between speaking rate and WER across accents: r = {rate_corr:.2f}")
     print("\nPer accent (sorted by WER):")
     print(per_accent.to_string())
     print("\nExamples (2 per accent):")
-    for accent, g in meta.groupby("accent"):
-        for _, r in g.sample(min(2, len(g)), random_state=0).iterrows():
-            print(f"[{accent}]\n   REF: {r['text']}\n   HYP: {r['prediction']}")
+    for accent, accent_rows in meta.groupby("accent"):
+        for _, row in accent_rows.sample(min(2, len(accent_rows)), random_state=0).iterrows():
+            print(f"[{accent}]\n   REF: {row['text']}\n   HYP: {row['prediction']}")
 
     meta[["id", "accent", "speaker", "text", "prediction"]].to_csv(f"{run_dir}/{split}_predictions.csv", index=False)
     per_accent.to_csv(f"{run_dir}/{split}_per_accent.csv")
     with open(f"{run_dir}/{split}_summary.json", "w") as f:
         json.dump({"split": split, "model": model_path, "ctc_loss": round(loss, 4), "overall": overall,
-                   "average_per_accent_WER_%": round(per_accent["WER_%"].astype(float).mean(), 2),
-                   "average_per_accent_CER_%": round(per_accent["CER_%"].astype(float).mean(), 2),
+                   "average_per_accent_WER_%": round(avg_wer, 2),
+                   "average_per_accent_CER_%": round(avg_cer, 2),
                    "rate_vs_WER_correlation": round(rate_corr, 2)}, f, indent=2)
     plot_per_accent(per_accent, overall, run_dir, split)
     print(f"\nSaved {run_dir}/{split}_predictions.csv, {split}_per_accent.csv, {split}_summary.json, "
