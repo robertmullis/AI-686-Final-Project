@@ -18,7 +18,7 @@ RUNS_DIR = "runs"         # every combination of settings gets its own folder in
 TRAIN_FRACTION = 1.0      # final model: all training data (0.15 was used for tuning)
 EPOCHS = 30               # final model: 30 epochs (10 was used for tuning)
 BATCH_SIZE = 32
-LR = 1e-3
+LR = 5e-4
 NUM_WORKERS = 2
 CNN_CHANNELS = 32
 CNN_LAYERS = 4            # first 2 layers use stride 2 (time /4); extra layers use stride 1
@@ -240,7 +240,7 @@ def main():
             optimizer.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(optimizer)
             scaler.update()
             scheduler.step()

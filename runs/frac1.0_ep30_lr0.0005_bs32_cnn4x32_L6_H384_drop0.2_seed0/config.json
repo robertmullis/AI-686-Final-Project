@@ -1,0 +1,14 @@
+{
+  "TRAIN_FRACTION": 1.0,
+  "EPOCHS": 30,
+  "LR": 0.0005,
+  "BATCH_SIZE": 32,
+  "CNN_CHANNELS": 32,
+  "CNN_LAYERS": 4,
+  "GRU_LAYERS": 6,
+  "GRU_HIDDEN": 384,
+  "DROPOUT": 0.2,
+  "SEED": 0,
+  "train_hours": 142.0,
+  "parameters_M": 15.36
+}
