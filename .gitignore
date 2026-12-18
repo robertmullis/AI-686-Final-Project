@@ -7,6 +7,7 @@ __pycache__/
 accented_english/
 data/
 features/
+features1/
 
 # Model weights (large: best.pt ~60 MB, last.pt ~180 MB per run)
 checkpoints/
@@ -14,3 +15,6 @@ checkpoints/
 
 # Hugging Face / datasets caches
 .cache/
+
+# Uneeded Code
+my fpcode.py

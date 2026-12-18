@@ -1,0 +1,18 @@
+{
+  "split": "test",
+  "model": "runs/frac1.0_ep30_lr0.0005_bs32_cnn4x32_L6_H384_drop0.2_seed0_test/final.pt",
+  "ctc_loss": 0.5184,
+  "overall": {
+    "clips": 11250,
+    "words": 105966,
+    "WER_%": 31.23,
+    "CER_%": 12.49,
+    "sub_%": 25.96,
+    "del_%": 2.21,
+    "ins_%": 3.05,
+    "exact_sentences_%": 12.9
+  },
+  "average_per_accent_WER_%": 30.52,
+  "average_per_accent_CER_%": 12.22,
+  "rate_vs_WER_correlation": 0.41
+}

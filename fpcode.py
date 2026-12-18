@@ -45,7 +45,7 @@ from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence, pad_se
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 # =============================== settings ===============================
-TEST = False                 # False: train + validate. True: train + test (use only for the final evaluation).
+TEST = True                 # False: train + validate. True: train + test (use only for the final evaluation).
 REUSE_CHECKPOINT = None      # path to a trained model (.pt) to skip training, e.g.
                              # "runs/frac1.0_ep30_lr0.0005_bs32_cnn4x32_L6_H384_drop0.2_seed0/best.pt"
 
