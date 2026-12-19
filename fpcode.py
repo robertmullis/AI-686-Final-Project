@@ -1,25 +1,5 @@
-"""Accented English speech recognition: CNN + BiGRU + CTC trained from scratch on AESRC2020 (pengyizhou/accented_english).
-
-What this script does:
-  1. Prepare the data: load the parquet files, clean up the transcripts, remove validation/test
-     sentences that also appear in training, compute log-mel features (skipped if features already
-     exist). Saves an image of one example CNN input.
-
-  2. Train the model and plot the training loss. 
-     What happens next is determined by the 'TEST' switch:
-       TEST = False: check the model on the validation set after every epoch, plot validation
-                     loss and WER, and keep the epoch with the best validation WER.
-       TEST = True:  train for the full number of epochs without validation, then check the
-                     final model once on the test set.
-  3. Report the results: overall WER and CER, average of the per-accent WERs, per-accent results (error types, speaking
-     rate, unseen words), example transcriptions, plots and CSV files.
-
-Run from the project folder:  python fpcode.py
-
-To evaluate the model you already trained instead, set:
-TEST = True
-REUSE_CHECKPOINT = "runs/frac1.0_ep30_lr0.0005_bs32_cnn4x32_L6_H384_drop0.2_seed0/best.pt"
-"""
+# Team 1 Final Project Code
+# By Michael Tesis and Robert Mullis
 
 import csv
 import io
@@ -28,7 +8,6 @@ import math
 import os
 import re
 import time
-
 import jiwer
 import librosa
 import matplotlib
@@ -44,9 +23,9 @@ from matplotlib.ticker import MaxNLocator
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence, pad_sequence
 from torch.utils.data import DataLoader, Dataset, Sampler
 
-# =============================== settings ===============================
-TEST = True                 # False: train + validate. True: train + test (use only for the final evaluation).
-REUSE_CHECKPOINT = None      # path to a trained model (.pt) to skip training, e.g.
+# Settings 
+TEST = True                 # False: train + validate. True: train + test
+REUSE_CHECKPOINT = "runs/frac1.0_ep30_lr0.0005_bs32_cnn4x32_L6_H384_drop0.2_seed0_test/final.pt"     # path to a trained model (.pt) to skip training
                              # "runs/frac1.0_ep30_lr0.0005_bs32_cnn4x32_L6_H384_drop0.2_seed0/best.pt"
 
 PARQUET_DIR = "accented_english/data"   # train-*, valid-*, test-* parquet files
@@ -84,7 +63,7 @@ INDEX_2_CHAR = {i: c for c, i in CHAR_2_INDEX.items()}
 NUM_CLASSES = len(CHARS) + 1
 
 
-# =============================== 1. data ===============================
+# Data 
 def normalize(text):
     text = re.sub(r"[^a-z' ]", " ", text.lower())
     return " ".join(text.split())
@@ -100,9 +79,7 @@ def add_text(batch):
     return batch
 
 
-def load_splits():
-    """Load the parquet files, add duration and normalized text, remove valid/test sentences seen in train."""
-    
+def load_splits():                      # Load the parquet files, add duration and normalized text, remove valid/test sentences seen in train.
     splits = {}
     for split in ["train", "valid", "test"]:
         ds = load_dataset("parquet", data_files=f"{PARQUET_DIR}/{split}*.parquet", split="train")
@@ -141,9 +118,7 @@ def log_mel(y):
     return librosa.power_to_db(mel).T.astype(np.float16)
 
 
-def preprocess_split(ds, split):
-    """Write unpadded log-mel features (clip i = features[offsets[i]:offsets[i+1]]), targets and metadata."""
-    
+def preprocess_split(ds, split):         # Write unpadded log-mel features (clip i = features[offsets[i]:offsets[i+1]]), targets and metadata.
     out = f"{FEAT_DIR}/{split}"
     os.makedirs(out, exist_ok=True)
     num_clips = len(ds)
@@ -176,9 +151,7 @@ def preprocess_split(ds, split):
     return feats, int(offsets[-1])
 
 
-def save_norm_stats(feats, total_frames, chunk=1_000_000):
-    """Mean and standard deviation of each mel band over all training frames, read in chunks to save memory."""
-
+def save_norm_stats(feats, total_frames, chunk=1_000_000):           # Mean and standard deviation of each mel band over all training frames, read in chunks to save memory.
     band_sum = np.zeros(N_MELS)
     band_sq_sum = np.zeros(N_MELS)
     for start in range(0, total_frames, chunk):
@@ -202,9 +175,7 @@ def prepare_data():
     preprocess_split(splits["test"], "test")
 
 
-def plot_logmel_example(split="train", i=EXAMPLE_CLIP, out_dir="."):
-    """Plot one clip's log-mel spectrogram and the normalized version that goes into the CNN."""
-    
+def plot_logmel_example(split="train", i=EXAMPLE_CLIP, out_dir="."):          # Plot one clip's log-mel spectrogram and the normalized version that goes into the CNN.
     split_dir = f"{FEAT_DIR}/{split}"
     offsets = np.load(f"{split_dir}/offsets.npy")
     feats = np.load(f"{split_dir}/features.npy", mmap_mode="r")
@@ -239,7 +210,7 @@ def plot_logmel_example(split="train", i=EXAMPLE_CLIP, out_dir="."):
 class ASRDataset(Dataset):
     def __init__(self, split):
         self.dir = f"{FEAT_DIR}/{split}"
-        self.feats = None   # opened lazily in each worker (memmaps must not be pickled)
+        self.feats = None 
         self.offsets = np.load(f"{self.dir}/offsets.npy")
         self.targets = np.load(f"{self.dir}/targets.npy")
         self.target_offsets = np.load(f"{self.dir}/target_offsets.npy")
@@ -260,8 +231,7 @@ class ASRDataset(Dataset):
         return torch.from_numpy(x), torch.from_numpy(y), i
 
 
-def collate(batch):
-    """Pad a batch's clips to the same length and join their transcripts end to end (needed for CTCLoss)."""
+def collate(batch):                            # Pad a batch's clips to the same length and join their transcripts end to end (needed for CTCLoss).
     xs, ys, idx = zip(*batch)
     x_lens = torch.tensor([len(x) for x in xs])
     y_lens = torch.tensor([len(y) for y in ys])
@@ -269,8 +239,7 @@ def collate(batch):
             torch.cat(ys), y_lens, torch.tensor(idx))
 
 
-class BucketSampler(Sampler):
-    """Batches of clips with similar length; batch order shuffled every epoch."""
+class BucketSampler(Sampler):                 # Batches of clips with similar length; batch order shuffled every epoch.
     def __init__(self, lengths, indices, batch_size, shuffle):
         self.lengths, self.indices, self.batch_size, self.shuffle = lengths, np.asarray(indices), batch_size, shuffle
 
@@ -288,9 +257,7 @@ class BucketSampler(Sampler):
         return math.ceil(len(self.indices) / self.batch_size)
 
 
-def subset_by_accent(accents, fraction, seed):
-    """Pick the same fraction of clips from every accent (used for quick tuning runs)."""
-    
+def subset_by_accent(accents, fraction, seed):      # Pick the same fraction of clips from every accent (used for quick tuning runs).
     if fraction >= 1.0:
         return np.arange(len(accents))
     rng = np.random.default_rng(seed)
@@ -308,7 +275,7 @@ def make_loader(ds, indices, shuffle):
                       num_workers=NUM_WORKERS, pin_memory=True, persistent_workers=NUM_WORKERS > 0)
 
 
-# =============================== model ===============================
+# Model
 class CNNBiGRU(nn.Module):
     def __init__(self):
         super().__init__()
@@ -344,8 +311,7 @@ class CNNBiGRU(nn.Module):
         return self.out(self.dropout(x)), out_lens # logits (batch, steps, NUM_CLASSES)
 
 
-def greedy_decode(logits, out_lens):
-    """Most likely character at each step, then merge repeats and drop blanks."""
+def greedy_decode(logits, out_lens):            # Most likely character at each step, then merge repeats and drop blanks.
     texts = []
     for char_ids, length in zip(logits.argmax(-1).cpu().numpy(), out_lens.tolist()):
         chars = []
@@ -359,9 +325,7 @@ def greedy_decode(logits, out_lens):
 
 
 @torch.no_grad()
-def evaluate(model, loader, ds, device, ctc):
-    """Greedy transcriptions (in dataset order) and average CTC loss for one split."""
-    
+def evaluate(model, loader, ds, device, ctc):          # Greedy transcriptions (in dataset order) and average CTC loss for one split.
     model.eval()
     preds, total_loss, n_batches = {}, 0.0, 0
     for x, x_lens, y, y_lens, idx in loader:
@@ -378,14 +342,13 @@ def evaluate(model, loader, ds, device, ctc):
     return [preds[i] for i in range(len(ds))], total_loss / n_batches
 
 
-# =============================== 2. training (+ validation) ===============================
+# Training + Validation
 def run_name():
     return (f"frac{TRAIN_FRACTION}_ep{EPOCHS}_lr{LR}_bs{BATCH_SIZE}_cnn{CNN_LAYERS}x{CNN_CHANNELS}"
             f"_L{GRU_LAYERS}_H{GRU_HIDDEN}_drop{DROPOUT}_seed{SEED}_{'test' if TEST else 'valid'}")
 
 
-def load_checkpoint(path, model, optimizer, scheduler, scaler, device):
-    """Resume an interrupted run. Return (first epoch to run, best WER)."""
+def load_checkpoint(path, model, optimizer, scheduler, scaler, device):         # Resume an interrupted run. Return (first epoch to run, best WER).
     if not os.path.exists(path):
         return 0, float("inf")
     checkpoint = torch.load(path, map_location=device)
@@ -397,8 +360,7 @@ def load_checkpoint(path, model, optimizer, scheduler, scaler, device):
     return checkpoint["epoch"] + 1, checkpoint["best_wer"]
 
 
-def train_one_epoch(model, loader, optimizer, scheduler, scaler, ctc, device, epoch):
-    """One pass over the training data. Returns the average training loss."""
+def train_one_epoch(model, loader, optimizer, scheduler, scaler, ctc, device, epoch):      # One pass over the training data. Returns the average training loss.
     model.train()
     start_time = time.time()
     running_loss = 0.0
@@ -437,10 +399,10 @@ def append_log_row(path, row):
         writer.writerow(row)
         
 
-def train(run_dir, device, validate):
-    """Train; if validate, evaluate on valid after every epoch and keep the best epoch as best.pt.
-    Without validation the final epoch is saved as final.pt. Returns the path of the model to evaluate."""
-    train_ds = ASRDataset("train")
+# Train. If validate, evaluate on valid after every epoch and keep the best epoch as best.pt.
+# Without validation the final epoch is saved as final.pt. Returns the path of the model to evaluate.
+def train(run_dir, device, validate):              
+    train_ds = ASRDataset("train")                  
     train_idx = subset_by_accent(train_ds.accents, TRAIN_FRACTION, SEED)
     train_loader = make_loader(train_ds, train_idx, shuffle=True)
     if validate:
@@ -494,8 +456,7 @@ def train(run_dir, device, validate):
     return model_path
 
 
-def plot_training(log_path, run_dir, validate):
-    """Training (and validation) loss per epoch; with validation, also WER/CER per epoch."""
+def plot_training(log_path, run_dir, validate):             # Training (and validation) loss per epoch. With validation, also WER/CER per epoch.
     log = pd.read_csv(log_path)
     if validate:
         fig, axes = plt.subplots(1, 2, figsize=(11, 4))
@@ -533,7 +494,7 @@ def plot_training(log_path, run_dir, validate):
     print("saved", path)
 
 
-# =============================== 3. results ===============================
+# Results
 def scores(refs, hyps):
     word_stats = jiwer.process_words(refs, hyps)
     num_words = word_stats.hits + word_stats.substitutions + word_stats.deletions
@@ -548,9 +509,7 @@ def scores(refs, hyps):
             "ins_%": round(100 * word_stats.insertions / num_words, 2),
             "exact_sentences_%": round(100 * exact_share, 1)}
 
-def per_accent_table(meta, train_vocab):
-    """One row per accent: scores, hours of audio, sentence length, speaking rate, unseen words."""
-    
+def per_accent_table(meta, train_vocab):                # One row per accent: scores, hours of audio, sentence length, speaking rate, unseen words.
     rows = {}
     for accent, accent_rows in meta.groupby("accent"):
         words = [word for text in accent_rows["text"] for word in text.split()]
@@ -562,8 +521,7 @@ def per_accent_table(meta, train_vocab):
     return pd.DataFrame(rows).T.astype({"clips": int, "words": int}).sort_values("WER_%")
 
 
-def report(split, model_path, run_dir, device):
-    """Evaluate one model on one split and print/save everything the report needs."""
+def report(split, model_path, run_dir, device):        # Evaluate one model on one split and print/save everything the report needs.
     ds = ASRDataset(split)
     model = CNNBiGRU().to(device)
     model.load_state_dict(torch.load(model_path, map_location=device))
@@ -587,7 +545,7 @@ def report(split, model_path, run_dir, device):
 
 
     pd.set_option("display.width", 250)
-    print(f"\n==================== RESULTS on {split.upper()} ({model_path}) ====================")
+    print(f"\nRESULTS on {split.upper()} ({model_path})")
     print(f"{overall['clips']} clips, {overall['words']} words, CTC loss {loss:.3f}")
     print(f"Overall WER {overall['WER_%']:.2f}%   CER {overall['CER_%']:.2f}%   "
           f"(substitutions {overall['sub_%']}%, deletions {overall['del_%']}%, insertions {overall['ins_%']}%)")
@@ -600,7 +558,7 @@ def report(split, model_path, run_dir, device):
     print("\nExamples (2 per accent):")
     for accent, accent_rows in meta.groupby("accent"):
         for _, row in accent_rows.sample(min(2, len(accent_rows)), random_state=0).iterrows():
-            print(f"[{accent}]\n   REF: {row['text']}\n   HYP: {row['prediction']}")
+            print(f"[{accent}]\n   TRUE: {row['text']}\n   PRED: {row['prediction']}")
 
     meta[["id", "accent", "speaker", "text", "prediction"]].to_csv(f"{run_dir}/{split}_predictions.csv", index=False)
     per_accent.to_csv(f"{run_dir}/{split}_per_accent.csv")
@@ -640,8 +598,6 @@ def plot_per_accent(per_accent, overall, run_dir, split):
     fig.savefig(f"{run_dir}/{split}_per_accent.png", dpi=150)
     plt.close(fig)
 
-
-# =============================== main ===============================
 def main():
     torch.manual_seed(SEED)
     np.random.seed(SEED)
