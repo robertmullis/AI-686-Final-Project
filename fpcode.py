@@ -26,7 +26,7 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 # Settings 
 TEST = True                 # False: train + validate. True: train + test
 REUSE_CHECKPOINT = "runs/frac1.0_ep30_lr0.0005_bs32_cnn4x32_L6_H384_drop0.2_seed0_test/final.pt"     # path to a trained model (.pt) to skip training
-                             # "runs/frac1.0_ep30_lr0.0005_bs32_cnn4x32_L6_H384_drop0.2_seed0/best.pt"
+                             # If None then full training
 
 PARQUET_DIR = "accented_english/data"   # train-*, valid-*, test-* parquet files
 FEAT_DIR = "features"                   # log-mel features (created once, reused afterwards)
